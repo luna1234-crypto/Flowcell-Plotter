@@ -420,5 +420,27 @@
     return dominantFraction >= 0.5 ? "hold" : "iv";
   }
 
-  return { SOURCE_QPX, SOURCE_TEST_BRIDGE, parseCsv, parseTimestamp, inspectCsv, normalizeCsv, sourceLabel, normalizedHeader, interpolateAt, inferExperimentKind };
+  function finalWindowStats(item, electrodeAreaCm2 = 5, windowSeconds = 30) {
+    if (!item?.points?.length) return null;
+    const area = Number(electrodeAreaCm2);
+    if (!Number.isFinite(area) || area <= 0) throw new Error("Electrode area must be a positive number.");
+    const nonZeroCurrentPoints = item.points.filter(point => Number.isFinite(point.current) && Math.abs(point.current) > 0);
+    const canUseFilenameFallback = item.ivMode === "step" && Number.isFinite(item.currentFromName);
+    const analysisPoints = nonZeroCurrentPoints.length ? nonZeroCurrentPoints : canUseFilenameFallback ? item.points : [];
+    if (!analysisPoints.length) return null;
+    const end = analysisPoints[analysisPoints.length - 1].elapsedTimeSeconds;
+    const last = analysisPoints.filter(point => point.elapsedTimeSeconds >= end - windowSeconds);
+    if (!last.length) return null;
+    const currentPoints = last.filter(point => Number.isFinite(point.current) && Math.abs(point.current) > 0);
+    const densityPoints = last.filter(point => Number.isFinite(point.currentDensity) && Math.abs(point.currentDensity) > 0);
+    return {
+      averageVoltage: last.reduce((sum, point) => sum + point.voltage, 0) / last.length,
+      averageCurrent: currentPoints.length ? currentPoints.reduce((sum, point) => sum + point.current, 0) / currentPoints.length : item.currentFromName,
+      averageCurrentDensity: densityPoints.length ? densityPoints.reduce((sum, point) => sum + point.currentDensity, 0) / densityPoints.length : item.currentFromName / area,
+      usedFilenameCurrentFallback: !nonZeroCurrentPoints.length && canUseFilenameFallback,
+      count: last.length,
+    };
+  }
+
+  return { SOURCE_QPX, SOURCE_TEST_BRIDGE, parseCsv, parseTimestamp, inspectCsv, normalizeCsv, sourceLabel, normalizedHeader, interpolateAt, inferExperimentKind, finalWindowStats };
 });
