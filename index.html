@@ -172,7 +172,7 @@
       <div class="controls">
         <div>
           <label for="fileInput">Flowcell folder (contains material folders)</label>
-          <input id="fileInput" type="file" webkitdirectory directory multiple accept=".csv,.CSV,.txt,.TXT" />
+          <input id="fileInput" type="file" webkitdirectory directory multiple />
           <p class="method-note">The new instrument software saves both <strong>readable</strong> and <strong>raw</strong> files. Flowcell Plotter uses the readable file and ignores raw files. Imported headers and raw values are read-only and are never edited.</p>
         </div>
         <div>
@@ -243,7 +243,7 @@
     </div>
   </main>
 
-  <script src="flowcell-importer.js?v=20261119-13"></script>
+  <script src="flowcell-importer.js?v=20261126-2"></script>
   <script>
     const ELECTRODE_AREA_CM2 = 5;
     const state = { materials: new Map(), selected: [], styles: new Map(), lineConfigs: [], issues: [], importIssues: [], skippedImportIssues: [], pendingFiles: [], importConfigs: [] };
@@ -540,11 +540,9 @@
     async function parseCsvFile(file, config) {
       const text = config?.text ?? await file.text();
       const normalized = FlowcellImporter.normalizeCsv(text, { source: config?.source, mapping: config?.mapping, voltageOnly: config?.voltageOnly, electrodeAreaCm2: ELECTRODE_AREA_CM2 });
-      let zeroCurrentRowCount = 0;
-      const points = normalized.points.filter(point => {
-        if (Number.isFinite(point.current) && Math.abs(point.current) === 0) { zeroCurrentRowCount += 1; return false; }
-        return true;
-      });
+      const points = normalized.points;
+      const zeroCurrentRowCount = points.filter(point => Number.isFinite(point.current) && Math.abs(point.current) === 0).length;
+      const nonZeroCurrentRowCount = points.filter(point => Number.isFinite(point.current) && Math.abs(point.current) > 0).length;
       const inferredKind = normalized.source === FlowcellImporter.SOURCE_QPX && /[\s_-]readable\.csv$/i.test(file.name)
         ? (FlowcellImporter.inferExperimentKind(points, file.name) || typeOf(file))
         : typeOf(file);
@@ -564,6 +562,7 @@
           : points.map(point => ({ elapsedTimeSeconds: point.elapsedTimeSeconds, voltage: point.voltage })),
         invalidRowCount: 0,
         zeroCurrentRowCount,
+        nonZeroCurrentRowCount,
         sourceFormat: normalized.source,
         mappedColumns: normalized.mappedColumns,
         alignment: normalized.alignment,
@@ -593,19 +592,7 @@
     }
 
     function last30Stats(item) {
-      if (!item?.points?.length) return null;
-      const end = item.points[item.points.length - 1].elapsedTimeSeconds;
-      const start = end - 30;
-      const last = item.points.filter(point => point.elapsedTimeSeconds >= start);
-      if (!last.length) return null;
-      const currentPoints = last.filter(point => Number.isFinite(point.current));
-      const densityPoints = last.filter(point => Number.isFinite(point.currentDensity));
-      return {
-        averageVoltage: last.reduce((sum, point) => sum + point.voltage, 0) / last.length,
-        averageCurrent: currentPoints.length ? currentPoints.reduce((sum, point) => sum + point.current, 0) / currentPoints.length : null,
-        averageCurrentDensity: densityPoints.length ? densityPoints.reduce((sum, point) => sum + point.currentDensity, 0) / densityPoints.length : null,
-        count: last.length,
-      };
+      return FlowcellImporter.finalWindowStats(item, ELECTRODE_AREA_CM2, 30);
     }
 
     function ivResult(item, geis, applyIR = false) {
@@ -682,8 +669,10 @@
         }
         if (missingSequence.length) addIssue("warning", material, null, `Missing order number${missingSequence.length === 1 ? "" : "s"}: ${missingSequence.join(", ")}. Sorted by filename current.`);
         ivItems.forEach(item => {
-          if (!item.points.length) addIssue("error", material, item.file.name, "No valid non-zero-current rows.");
+          if (!item.points.length) addIssue("error", material, item.file.name, "No valid data rows.");
+          else if (item.ivMode === "trace" && !item.nonZeroCurrentRowCount) addIssue("error", material, item.file.name, "No valid non-zero-current rows. IV trace skipped.");
           else if (!last30Stats(item)) addIssue("error", material, item.file.name, "Cannot calculate the final-30-s average.");
+          else if (last30Stats(item).usedFilenameCurrentFallback) addIssue("warning", material, item.file.name, `Measured current is zero. Using filename current (${item.currentFromName} A).`);
           if (item.invalidRowCount) addIssue("warning", material, item.file.name, `${item.invalidRowCount} row${item.invalidRowCount === 1 ? "" : "s"} skipped: invalid time, voltage, or current.`);
         });
         const currentGroups = new Map();
@@ -1186,6 +1175,7 @@
     }
 
     function formatNumber(value) { return Math.abs(value) >= 10 ? value.toFixed(0) : value.toFixed(2); }
+    function formatTableNumber(value, decimals) { return Number.isFinite(value) ? value.toFixed(decimals) : "n.a."; }
 
     function renderIV(groups) {
       const series = [];
@@ -1200,19 +1190,22 @@
         const stepItems = group.files.filter(item => item.kind === "iv" && item.ivMode !== "trace")
           .map(item => ({ item, result: ivResult(item, group.geis, applyIR) }))
           .filter(entry => entry.result)
-          .sort((a, b) => a.result.appliedCurrent - b.result.appliedCurrent || (a.item.orderFromName ?? Infinity) - (b.item.orderFromName ?? Infinity));
+          .sort((a, b) => (a.result.appliedCurrent ?? Infinity) - (b.result.appliedCurrent ?? Infinity) || (a.item.orderFromName ?? Infinity) - (b.item.orderFromName ?? Infinity));
         for (const { result } of stepItems) {
           if (applyIR && result.correctedVoltage == null) continue;
+          if (!Number.isFinite(result.averageCurrentDensity) || !Number.isFinite(result.rawVoltage)) continue;
           points.push({ x: result.averageCurrentDensity, y: applyIR ? result.correctedVoltage : result.rawVoltage });
         }
         if (points.length) series.push({ points, label: group.style.label, color: group.style.color, lineStyle: group.style.lineStyle, markers: true });
         const traceItems = group.files.filter(item => item.kind === "iv" && item.ivMode === "trace");
         traceItems.forEach(item => {
           if (applyIR && !Number.isFinite(group.geis?.rs)) return;
-          const trace = item.points.map(point => ({
-            x: point.currentDensity,
-            y: applyIR ? point.voltage - point.current * group.geis.rs : point.voltage,
-          }));
+          const trace = item.points
+            .filter(point => Number.isFinite(point.currentDensity) && Math.abs(point.currentDensity) > 0 && Number.isFinite(point.voltage))
+            .map(point => ({
+              x: point.currentDensity,
+              y: applyIR ? point.voltage - point.current * group.geis.rs : point.voltage,
+            }));
           if (trace.length) series.push({ points: trace, label: group.style.label, color: group.style.color, lineStyle: group.style.lineStyle, markers: false });
         });
       }
@@ -1239,7 +1232,7 @@
           });
         });
       });
-      rows.sort((a, b) => a.groupIndex - b.groupIndex || a.appliedCurrent - b.appliedCurrent);
+      rows.sort((a, b) => a.groupIndex - b.groupIndex || (a.appliedCurrent ?? Infinity) - (b.appliedCurrent ?? Infinity));
       const table = $("ivTable");
       const empty = $("ivTableEmpty");
       if (!rows.length) {
@@ -1251,14 +1244,14 @@
       empty.hidden = true;
       table.querySelector("tbody").innerHTML = rows.map(row => `<tr>
         <td>${row.material}</td>
-        <td>${row.appliedCurrent == null ? "n.a." : row.appliedCurrent.toFixed(6)}</td>
-        <td>${row.averageCurrent.toFixed(6)}</td>
-        <td>${row.appliedCurrentDensity == null ? "n.a." : row.appliedCurrentDensity.toFixed(6)}</td>
-        <td>${row.averageCurrentDensity.toFixed(6)}</td>
-        <td>${row.rawVoltage.toFixed(6)}</td>
-        <td>${row.rs == null ? "n.a." : row.rs.toFixed(6)}</td>
-        <td>${row.irDrop == null ? "n.a." : row.irDrop.toFixed(6)}</td>
-        <td>${row.correctedVoltage == null ? "n.a." : row.correctedVoltage.toFixed(6)}</td>
+        <td>${formatTableNumber(row.appliedCurrent, 6)}</td>
+        <td>${formatTableNumber(row.averageCurrent, 6)}</td>
+        <td>${formatTableNumber(row.appliedCurrentDensity, 6)}</td>
+        <td>${formatTableNumber(row.averageCurrentDensity, 6)}</td>
+        <td>${formatTableNumber(row.rawVoltage, 6)}</td>
+        <td>${formatTableNumber(row.rs, 6)}</td>
+        <td>${formatTableNumber(row.irDrop, 6)}</td>
+        <td>${formatTableNumber(row.correctedVoltage, 6)}</td>
         <td>${row.file}</td>
         <td>${row.geisFile}</td>
       </tr>`).join("");
